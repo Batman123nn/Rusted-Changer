@@ -49,7 +49,7 @@ fn main() -> Result<()> {
     // free port at start and save it if that ever happens.
     #[cfg(windows)]
     let path = "127.0.0.1:47613";
-    let running = Stream::connect(path);
+    let running = Stream::connect(&path);
     if std::env::args().any(|arg| arg == "--toggle") {
         running.map_err(|e| anyhow!("the skin changer is not running: {e}"))?;
         return Ok(());
