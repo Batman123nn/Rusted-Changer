@@ -1,4 +1,4 @@
-# CS2 skin changer
+# RustChanger (CS2 skin changer)
 
 A client-side skin changer for Counter-Strike 2 on Linux, written in Rust.
 
