@@ -13,15 +13,15 @@ use gpui::{
     App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle, ScrollStrategy, Size,
     Stateful, Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, img, layer_shell::*, point, prelude::*, px,
-    retain_all, rgb, uniform_list,
+    WindowHandle, WindowKind, WindowOptions, div, img, layer_shell::*, linear_color_stop,
+    linear_gradient, point, prelude::*, px, retain_all, rgb, uniform_list,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Event,
     catalog::{self, Entry, Kind, Picture, Tab},
-    choice::{Added, Choices},
+    choice::{Added, Choices, LAST_SEED, MUSIC_KIT, NEW, Skin},
 };
 
 const COLUMNS: usize = 4;
@@ -29,6 +29,84 @@ const PANEL: Size<Pixels> = Size {
     width: px(1100.),
     height: px(720.),
 };
+/// The window for the float and pattern, and its sliders.
+const EDITOR: Size<Pixels> = Size {
+    width: px(380.),
+    height: px(460.),
+};
+const TRACK: Pixels = px(340.);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slider {
+    Wear,
+    Seed,
+}
+
+/// The skin whose float and pattern are being chosen.
+struct Editor {
+    kind: usize,
+    entry: usize,
+    /// For the game's inventory, not only for the match.
+    inventory: bool,
+    wear: f32,
+    seed: u16,
+    /// The slider the mouse holds.
+    held: Option<Slider>,
+}
+
+impl Editor {
+    fn set(&mut self, slider: Slider, part: f32, (low, high): (f32, f32)) {
+        let part = part.clamp(0., 1.);
+        match slider {
+            Slider::Wear => self.wear = low + (high - low) * part,
+            Slider::Seed => self.seed = (part * f32::from(LAST_SEED)).round() as u16,
+        }
+    }
+
+    /// One small step up or down.
+    fn step(&mut self, slider: Slider, up: bool, (low, high): (f32, f32)) {
+        match slider {
+            Slider::Wear => {
+                let step = if up { 0.001 } else { -0.001 };
+                self.wear = (self.wear + step).clamp(low, high);
+            }
+            Slider::Seed if up => self.seed = (self.seed + 1).min(LAST_SEED),
+            Slider::Seed => self.seed = self.seed.saturating_sub(1),
+        }
+    }
+}
+
+/// Where each condition starts, its names, and its colour there, from green to red.
+const CONDITIONS: [(f32, &str, &str, u32); 5] = [
+    (0., "FN", "Factory New", 0x2ecc40),
+    (0.07, "MW", "Minimal Wear", 0x8bd32b),
+    (0.15, "FT", "Field-Tested", 0xd4d32b),
+    (0.38, "WW", "Well-Worn", 0xf0a029),
+    (0.45, "BS", "Battle-Scarred", 0xf07029),
+];
+const MOST_WORN: u32 = 0xe03131;
+const GREEN: u32 = CONDITIONS[0].3;
+
+/// The game's name for a float.
+fn condition(wear: f32) -> &'static str {
+    let mut found = CONDITIONS.iter().rev();
+    found.find(|c| wear >= c.0).unwrap_or(&CONDITIONS[0]).2
+}
+
+/// The conditions a skin exists in: short name, share of its range, colours at both ends.
+fn conditions((low, high): (f32, f32)) -> Vec<(&'static str, f32, u32, u32)> {
+    (0..CONDITIONS.len())
+        .filter_map(|i| {
+            let (start, name, _, color) = CONDITIONS[i];
+            let (end, next) = CONDITIONS
+                .get(i + 1)
+                .map_or((1., MOST_WORN), |c| (c.0, c.3));
+            let share = (end.min(high) - start.max(low)) / (high - low);
+            (share > 0.).then_some((name, share, color, next))
+        })
+        .collect()
+}
+
 const TABS: [(Tab, &str); 5] = [
     (Tab::Weapons, "Weapons"),
     (Tab::Knives, "Knives"),
@@ -123,6 +201,7 @@ pub struct Menu {
     grabbed: Option<Point<Pixels>>,
     /// The right-clicked skin (its kind and entry) and where it was clicked.
     clicked: Option<(usize, usize, Point<Pixels>)>,
+    editor: Option<Editor>,
     search: String,
     status: String,
     error: Option<String>,
@@ -185,6 +264,7 @@ impl Menu {
             open_items: [7, 0, 0, 2, 0],
             grabbed: None,
             clicked: None,
+            editor: None,
             search: String::new(),
             status: "Starting".into(),
             error: None,
@@ -230,6 +310,7 @@ impl Menu {
                 }
                 self.send();
                 self.clicked = None;
+                self.editor = None;
                 let choices = &self.settings.choices;
                 for (slot, chosen) in [(1, choices.knife), (2, choices.gloves)] {
                     let first = || self.kinds.iter().find(|k| k.tab == TABS[slot].0);
@@ -296,14 +377,81 @@ impl Menu {
 
     fn is_chosen(&self, kind: &Kind, entry: &Entry) -> bool {
         let choices = &self.settings.choices;
-        let skin = Some((kind.item, entry.skin));
         match kind.tab {
-            Tab::Weapons => choices.weapons.get(&kind.item) == Some(&entry.skin),
-            Tab::Knives => choices.knife == skin,
-            Tab::Gloves => choices.gloves == skin,
+            Tab::Weapons | Tab::Knives | Tab::Gloves => self.chosen_skin(kind, entry).is_some(),
             Tab::Agents => choices.agents[side(kind.item)] == entry.model,
             Tab::Music => choices.music.map(u32::from) == Some(entry.skin.paint),
         }
+    }
+
+    /// The choice for the match if it is this skin, with its float and pattern.
+    fn chosen_skin(&self, kind: &Kind, entry: &Entry) -> Option<Skin> {
+        let choices = &self.settings.choices;
+        let chosen = match kind.tab {
+            Tab::Weapons => choices.weapons.get(&kind.item).copied(),
+            Tab::Knives => choices.knife.filter(|c| c.0 == kind.item).map(|c| c.1),
+            Tab::Gloves => choices.gloves.filter(|c| c.0 == kind.item).map(|c| c.1),
+            Tab::Agents | Tab::Music => None,
+        };
+        chosen.filter(|skin| skin.paint == entry.skin.paint)
+    }
+
+    /// Opens the window for the float and pattern. False if the entry has neither.
+    fn edit(&mut self, at: usize, i: usize, inventory: bool) -> bool {
+        let (kind, entry) = (&self.kinds[at], &self.kinds[at].entries[i]);
+        if matches!(kind.tab, Tab::Agents | Tab::Music) || entry.skin.paint == 0 {
+            return false;
+        }
+        let now = if inventory {
+            self.added(kind, entry)
+                .map(|added| (added.wear, added.seed))
+        } else {
+            (self.chosen_skin(kind, entry)).map(|skin| (skin.wear, skin.seed))
+        };
+        let (wear, seed) = now.unwrap_or((NEW, 0));
+        self.editor = Some(Editor {
+            kind: at,
+            entry: i,
+            inventory,
+            wear: wear.clamp(entry.wear.0, entry.wear.1),
+            seed,
+            held: None,
+        });
+        true
+    }
+
+    fn apply_editor(&mut self) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let (kind, entry) = (
+            &self.kinds[editor.kind],
+            &self.kinds[editor.kind].entries[editor.entry],
+        );
+        let skin = Skin {
+            wear: editor.wear,
+            seed: editor.seed,
+            ..entry.skin
+        };
+        if editor.inventory {
+            let id = item_and_paint(kind, entry);
+            if self.added(kind, entry).is_none() {
+                self.change_inventory(editor.kind, editor.entry, [false; 2]);
+            }
+            let mut list = self.settings.choices.inventory.iter_mut();
+            if let Some(added) = list.find(|added| (added.item, added.paint) == id) {
+                (added.wear, added.seed) = (skin.wear, skin.seed);
+            }
+        } else {
+            let choices = &mut self.settings.choices;
+            match kind.tab {
+                Tab::Knives => choices.knife = Some((kind.item, skin)),
+                Tab::Gloves => choices.gloves = Some((kind.item, skin)),
+                _ => drop(choices.weapons.insert(kind.item, skin)),
+            }
+        }
+        self.send();
+        self.save();
     }
 
     fn chosen<'a>(&self, kind: &'a Kind) -> Option<&'a Entry> {
@@ -333,7 +481,7 @@ impl Menu {
 
     fn added(&self, kind: &Kind, entry: &Entry) -> Option<&Added> {
         (self.settings.choices.inventory.iter())
-            .find(|added| added.item == kind.item && added.paint == entry.skin.paint)
+            .find(|added| (added.item, added.paint) == item_and_paint(kind, entry))
     }
 
     /// Equips the skin on these sides, or takes it off if it already is. Without a side, adds it to
@@ -341,11 +489,20 @@ impl Menu {
     fn change_inventory(&mut self, kind: usize, entry: usize, sides: [bool; 2]) {
         let kind = &self.kinds[kind];
         let entry = &kind.entries[entry];
+        let (item, paint) = item_and_paint(kind, entry);
+        if kind.tab == Tab::Agents
+            && let Some(model) = &entry.model
+        {
+            let models = &mut self.settings.choices.agent_models;
+            models.insert(item, model.clone());
+        }
         let added = Added {
-            item: kind.item,
-            paint: entry.skin.paint,
+            item,
+            paint,
             rarity: catalog::rank(entry.color) as u8 + 1,
             old_model: entry.skin.old_model,
+            wear: NEW.clamp(entry.wear.0, entry.wear.1),
+            seed: 0,
             loadout: [false; 2],
         };
         // One knife, one pair of gloves and one skin of each gun can be equipped on a side.
@@ -423,6 +580,14 @@ impl Menu {
 
     fn key(&mut self, event: &KeyDownEvent) {
         let key = &event.keystroke;
+        if self.editor.is_some() {
+            match key.key.as_str() {
+                "escape" => self.editor = None,
+                "enter" => self.apply_editor(),
+                _ => {}
+            }
+            return;
+        }
         match key.key.as_str() {
             "escape" if self.clicked.is_some() => self.clicked = None,
             "escape" => drop(self.events.unbounded_send(Event::Toggle)),
@@ -609,7 +774,6 @@ impl Menu {
                 .map(|(label, back, front, _)| (label, back, front))
                 .collect(),
         };
-        let has_menu = matches!(kind.tab, Tab::Weapons | Tab::Knives | Tab::Gloves);
         let picture = self
             .pictures
             .contains(&entry.picture.id)
@@ -659,25 +823,25 @@ impl Menu {
                 }),
             ))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.choose(at, i);
+                if !this.edit(at, i, false) {
+                    this.choose(at, i);
+                }
                 cx.notify();
             }))
-            .when(has_menu, |card| {
-                card.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.clicked = Some((at, i, event.position));
-                        cx.notify();
-                    }),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.clicked = Some((at, i, event.position));
+                    cx.notify();
+                }),
+            )
     }
 
     /// The menu of a right-clicked skin, above a layer that closes it.
     fn skin_menu(&self, screen: Size<Pixels>, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         const SIZE: Size<Pixels> = Size {
             width: px(210.),
-            height: px(188.),
+            height: px(222.),
         };
         let (at, i, place) = self.clicked?;
         let theme = self.theme();
@@ -693,14 +857,27 @@ impl Menu {
                 }))
         };
         let [t, ct] = added.map_or([false; 2], |added| added.loadout);
-        let mut rows = vec![row(
-            [false; 2],
-            if added.is_some() {
-                "Remove from inventory"
-            } else {
-                "Add to inventory"
-            },
-        )];
+        let edit = |label: &'static str| {
+            self.row(label, label, false)
+                .text_sm()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.edit(at, i, true) {
+                        this.change_inventory(at, i, [false; 2]);
+                    }
+                    this.clicked = None;
+                    cx.notify();
+                }))
+        };
+        let has_paint = !matches!(kind.tab, Tab::Agents | Tab::Music) && entry.skin.paint != 0;
+        let mut rows = Vec::new();
+        if added.is_none() {
+            rows.push(edit("Add to inventory"));
+        } else {
+            rows.push(row([false; 2], "Remove from inventory"));
+            if has_paint {
+                rows.push(edit("Change float and pattern"));
+            }
+        }
         if kind.tab == Tab::Weapons {
             let label = if t && ct {
                 "Remove from loadout"
@@ -708,7 +885,8 @@ impl Menu {
                 "Add to loadout"
             };
             rows.push(row([true; 2], label));
-        } else {
+        } else if matches!(kind.tab, Tab::Knives | Tab::Gloves) {
+            // Agents belong to one side and music kits to none; the game's own menu equips them.
             let label = if t && ct {
                 "Remove on both sides"
             } else {
@@ -758,6 +936,263 @@ impl Menu {
                         })),
                 )
                 .child(menu),
+        )
+    }
+
+    fn slider(
+        &self,
+        slider: Slider,
+        label: String,
+        part: f32,
+        range: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme();
+        let name = if slider == Slider::Wear {
+            "wear"
+        } else {
+            "seed"
+        };
+        let button = |up: bool, cx: &mut Context<Self>| {
+            div()
+                .id((name, usize::from(up)))
+                .px_3()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(theme.card))
+                .hover(|button| button.bg(rgb(theme.hover)))
+                .child(if up { "+" } else { "-" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(editor) = &mut this.editor {
+                        editor.step(slider, up, range);
+                        cx.notify();
+                    }
+                }))
+        };
+        let (down, up) = (button(false, cx), button(true, cx));
+        let parts = match slider {
+            Slider::Wear => conditions(range),
+            Slider::Seed => vec![("", 1., GREEN, GREEN)],
+        };
+        let names = (slider == Slider::Wear).then(|| {
+            div()
+                .flex()
+                .text_xs()
+                .text_color(rgb(theme.dim))
+                .children(parts.iter().map(|&(name, share, ..)| {
+                    let width = TRACK * share;
+                    div()
+                        .w(width)
+                        .flex()
+                        .justify_center()
+                        // No room for the name of a very short part.
+                        .when(width >= px(18.), |part| part.child(name))
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_1().child(label))
+                    .child(down)
+                    .child(up),
+            )
+            .children(names)
+            .child(
+                // Higher than the bar it shows, so it is easy to hit.
+                div()
+                    .relative()
+                    .w(TRACK)
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if let Some(editor) = &mut this.editor {
+                                editor.held = Some(slider);
+                            }
+                            this.slide(event.position, window.viewport_size());
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.))
+                            .flex()
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .children(parts.into_iter().map(|(_, share, from, to)| {
+                                div().h_full().w(TRACK * share).bg(linear_gradient(
+                                    90.,
+                                    linear_color_stop(rgb(from), 0.),
+                                    linear_color_stop(rgb(to), 1.),
+                                ))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(TRACK * part.clamp(0., 1.) - px(3.))
+                            .top(px(2.))
+                            .w(px(6.))
+                            .h(px(18.))
+                            .rounded_sm()
+                            .bg(rgb(0xffffff)),
+                    ),
+            )
+    }
+
+    /// The top left corner of the editor: the middle of the panel.
+    fn editor_corner(&self, screen: Size<Pixels>) -> Point<Pixels> {
+        let corner = self.corner(screen);
+        point(
+            corner.x + (PANEL.width - EDITOR.width) / 2.,
+            corner.y + (PANEL.height - EDITOR.height) / 2.,
+        )
+    }
+
+    /// Moves the held slider to the mouse. False if none is held.
+    fn slide(&mut self, mouse: Point<Pixels>, screen: Size<Pixels>) -> bool {
+        let start = self.editor_corner(screen).x + (EDITOR.width - TRACK) / 2.;
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        let Some(held) = editor.held else {
+            return false;
+        };
+        let range = self.kinds[editor.kind].entries[editor.entry].wear;
+        editor.set(held, (mouse.x - start) / TRACK, range);
+        true
+    }
+
+    /// The window for the float and pattern, above a layer that closes it.
+    fn editor(&self, screen: Size<Pixels>, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let editor = self.editor.as_ref()?;
+        let theme = self.theme();
+        let kind = &self.kinds[editor.kind];
+        let entry = &kind.entries[editor.entry];
+        let (low, high) = entry.wear;
+        let corner = self.editor_corner(screen);
+        let picture = (self.pictures.contains(&entry.picture.id))
+            .then(|| catalog::picture_path(&entry.picture.id).ok())
+            .flatten();
+        let button = |label: &'static str, color: u32| {
+            div()
+                .id(label)
+                .flex_1()
+                .py_2()
+                .flex()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(color))
+                .child(label)
+        };
+        let apply = match (editor.inventory, self.added(kind, entry).is_some()) {
+            (true, false) => "Add to inventory",
+            _ => "Apply",
+        };
+        let chosen = !editor.inventory && self.is_chosen(kind, entry);
+        let wear = self.slider(
+            Slider::Wear,
+            format!("Float {:.4}  {}", editor.wear, condition(editor.wear)),
+            (editor.wear - low) / (high - low),
+            entry.wear,
+            cx,
+        );
+        let seed = self.slider(
+            Slider::Seed,
+            format!("Pattern {}", editor.seed),
+            f32::from(editor.seed) / f32::from(LAST_SEED),
+            entry.wear,
+            cx,
+        );
+        let window = div()
+            .absolute()
+            .left(corner.x)
+            .top(corner.y)
+            .w(EDITOR.width)
+            .h(EDITOR.height)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .py_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.side))
+            .text_color(rgb(theme.text))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(TRACK)
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("{} | {}", kind.name, entry.name)),
+            )
+            .child(
+                div()
+                    .w(TRACK)
+                    .h(px(190.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(picture.map(|p| img(p).size_full().object_fit(ObjectFit::Contain))),
+            )
+            .child(wear)
+            .child(seed)
+            .child(
+                div()
+                    .w(TRACK)
+                    .flex()
+                    .gap_2()
+                    .when(chosen, |row| {
+                        row.child(button("Remove", theme.card).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(editor) = this.editor.take() {
+                                    this.choose(editor.kind, editor.entry);
+                                }
+                                cx.notify();
+                            },
+                        )))
+                    })
+                    .child(
+                        button(apply, theme.accent).on_click(cx.listener(|this, _, _, cx| {
+                            this.apply_editor();
+                            cx.notify();
+                        })),
+                    ),
+            );
+        Some(
+            div()
+                .id("close editor")
+                .occlude()
+                .absolute()
+                .size_full()
+                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    this.editor = None;
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        if let Some(editor) = &mut this.editor {
+                            editor.held = None;
+                        }
+                    } else if this.slide(event.position, window.viewport_size()) {
+                        cx.notify();
+                    }
+                }))
+                .child(window),
         )
     }
 
@@ -912,12 +1347,22 @@ impl Render for Menu {
             .size_full()
             .child(panel)
             .children(self.skin_menu(window.viewport_size(), cx))
+            .children(self.editor(window.viewport_size(), cx))
     }
 }
 
 /// The place of a team number in `Choices::agents`.
 fn side(team: u16) -> usize {
     usize::from(team == 3)
+}
+
+/// What an entry is in the game's inventory.
+fn item_and_paint(kind: &Kind, entry: &Entry) -> (u16, u32) {
+    match kind.tab {
+        Tab::Agents => (entry.skin.paint as u16, 0),
+        Tab::Music => (MUSIC_KIT, entry.skin.paint),
+        _ => (kind.item, entry.skin.paint),
+    }
 }
 
 /// See `Menu::change_inventory`. `same_slot` are the items that cannot be equipped together.
@@ -958,6 +1403,8 @@ mod tests {
             paint: 417,
             rarity: 6,
             old_model: false,
+            wear: NEW,
+            seed: 0,
             loadout: [false; 2],
         };
         let mut list = Vec::new();
@@ -976,10 +1423,55 @@ mod tests {
     }
 
     #[test]
+    fn sliders_stay_in_the_range_of_the_skin() {
+        let range = (0.06, 0.8);
+        let mut editor = Editor {
+            kind: 0,
+            entry: 0,
+            inventory: false,
+            wear: NEW,
+            seed: 0,
+            held: None,
+        };
+        editor.set(Slider::Wear, -1., range);
+        editor.step(Slider::Wear, false, range);
+        assert_eq!(editor.wear, 0.06);
+        editor.set(Slider::Wear, 2., range);
+        assert!((editor.wear - 0.8).abs() < 1e-6);
+        editor.step(Slider::Seed, false, range);
+        assert_eq!(editor.seed, 0);
+        editor.set(Slider::Seed, 0.661, range);
+        assert_eq!(editor.seed, 661);
+        editor.set(Slider::Seed, 9., range);
+        editor.step(Slider::Seed, true, range);
+        assert_eq!(editor.seed, LAST_SEED);
+        assert_eq!(
+            (condition(0.0699), condition(0.45)),
+            ("Factory New", "Battle-Scarred")
+        );
+    }
+
+    #[test]
+    fn the_scale_shows_only_the_conditions_a_skin_has() {
+        let names = |range| conditions(range).iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(names((0., 1.)), ["FN", "MW", "FT", "WW", "BS"]);
+        assert_eq!(names((0., 0.08)), ["FN", "MW"]);
+        assert_eq!(names((0.4, 1.)), ["WW", "BS"]);
+        let whole: f32 = conditions((0.06, 0.8)).iter().map(|c| c.1).sum();
+        assert!((whole - 1.).abs() < 1e-5);
+        assert_eq!(
+            (condition(0.07), condition(0.4)),
+            ("Minimal Wear", "Well-Worn")
+        );
+    }
+
+    #[test]
     fn the_first_saved_lists_still_load() {
         let load = |loadout| {
             let saved = format!(r#"{{"item":7,"paint":44,"rarity":6,"loadout":{loadout}}}"#);
-            serde_json::from_str::<Added>(&saved).unwrap().loadout
+            let added = serde_json::from_str::<Added>(&saved).unwrap();
+            assert_eq!((added.wear, added.seed), (NEW, 0));
+            added.loadout
         };
         assert_eq!(load("true"), [true; 2]);
         assert_eq!(load("false"), [false; 2]);

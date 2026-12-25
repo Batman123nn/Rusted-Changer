@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Result, ensure};
 
 use crate::{
-    choice::{Added, Choices},
+    choice::{Added, Choices, MUSIC_KIT},
     inventory::{fake_id, is_fake},
     process::{Process, Writer},
     skin::{is_gloves, is_knife},
@@ -26,7 +26,6 @@ const SLOT_SIZE: usize = 16;
 const KNIFE_SLOT: usize = 0;
 const GLOVES_SLOT: usize = 41;
 const MUSIC_SLOT: usize = 54;
-pub const MUSIC_KIT: u16 = 1314;
 const NOTHING: u16 = 0xffff;
 /// From here on, an item ID is not a real item but describes one.
 pub const DESCRIBED: u64 = 0xf000_0000_0000_0000;
@@ -214,15 +213,19 @@ impl Loadout {
             let place = (i / SLOTS, i % SLOTS);
             let before = changed.get(&address);
             let own = own(now, before);
-            let wanted = chosen(choices, present, place.0, place.1, own).or_else(|| {
-                let id = keep(kept, place, now, before.map(|b| b.1), present, settled)?;
-                // The low half of our IDs is the kind of item.
-                Some(Slot {
-                    id,
-                    item: id as u16,
-                })
+            let chosen = chosen(choices, present, place.0, place.1, own);
+            // A kit chosen in our menu gives way to one equipped in the game's own menu.
+            let kept = if chosen.is_none() || place == (0, MUSIC_SLOT) {
+                keep(kept, place, now, before.map(|b| b.1), present, settled)
+            } else {
+                None
+            };
+            // The low half of our IDs is the kind of item.
+            let kept = kept.map(|id| Slot {
+                id,
+                item: id as u16,
             });
-            let wanted = wanted.unwrap_or(own);
+            let wanted = kept.or(chosen).unwrap_or(own);
             if wanted != now {
                 writer.write(address, &wanted.bytes())?;
             }
@@ -238,6 +241,7 @@ impl Loadout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice::NEW;
 
     const REAL_AK: Slot = Slot {
         id: 0xc_a850_a177,
@@ -251,6 +255,8 @@ mod tests {
             paint,
             rarity: 6,
             old_model: false,
+            wear: NEW,
+            seed: 0,
             loadout,
         };
         let (ak, knife) = (added(7, 44, [true; 2]), added(522, 415, [false, true]));

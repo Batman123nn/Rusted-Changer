@@ -25,6 +25,28 @@ fn ptrace(request: c_uint, pid: pid_t, address: usize, data: usize) -> io::Resul
     }
 }
 
+/// The game never came to the breakpoint, as while it is loading. Nothing was called or changed.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the game is busy")
+    }
+}
+impl std::error::Error for Busy {}
+
+/// The time to wait for the game ran out.
+#[derive(Debug)]
+struct TimedOut;
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the game did not respond in time")
+    }
+}
+impl std::error::Error for TimedOut {}
+
 fn debug_register(index: usize) -> usize {
     mem::offset_of!(libc::user, u_debugreg) + index * 8
 }
@@ -61,11 +83,18 @@ impl MainThread {
 
     /// Stops the main thread the next time it enters `breakpoint` with `stage` as argument.
     pub fn stop_at(pid: u32, breakpoint: u64, stage: u32) -> Result<Self> {
+        Self::stop_within(pid, breakpoint, stage, TIMEOUT)
+    }
+
+    fn stop_within(pid: u32, breakpoint: u64, stage: u32, time: Duration) -> Result<Self> {
         let mut thread = Self::attach(pid, breakpoint)?;
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + time;
         loop {
             thread.resume(0)?;
-            let regs = thread.wait_breakpoint(deadline, false)?;
+            let regs = match thread.wait_breakpoint(deadline, false) {
+                Err(e) if e.is::<TimedOut>() => return Err(Busy.into()),
+                regs => regs?,
+            };
             if regs.rsi as u32 == stage {
                 thread.entry = Some(regs);
                 return Ok(thread);
@@ -163,6 +192,17 @@ impl MainThread {
         }
     }
 
+    fn registers(&self) -> Result<user_regs_struct> {
+        let mut regs: user_regs_struct = unsafe { mem::zeroed() };
+        ptrace(
+            libc::PTRACE_GETREGS,
+            self.pid,
+            0,
+            &mut regs as *mut _ as usize,
+        )?;
+        Ok(regs)
+    }
+
     fn set_registers(&self, regs: &user_regs_struct) -> Result<()> {
         ptrace(libc::PTRACE_SETREGS, self.pid, 0, regs as *const _ as usize)?;
         Ok(())
@@ -197,7 +237,7 @@ impl MainThread {
         let mut status = 0;
         loop {
             match unsafe { libc::waitpid(self.pid, &mut status, libc::__WALL | libc::WNOHANG) } {
-                0 if Instant::now() > deadline => bail!("the game did not respond in time"),
+                0 if Instant::now() > deadline => bail!(TimedOut),
                 0 => std::thread::sleep(Duration::from_micros(50)),
                 -1 => return Err(io::Error::last_os_error().into()),
                 _ => break,
@@ -213,11 +253,29 @@ impl MainThread {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let status = self.wait(deadline)?;
+            // The breakpoint may be reached at the same moment. Its signal would kill the game,
+            // so it is taken here, also if it is still waiting to be delivered.
+            let signal = libc::WSTOPSIG(status);
             if status >> 16 != 0 {
+                if !self.trap_is_waiting()? {
+                    return Ok(());
+                }
+                self.resume(0)?;
+            } else if signal == libc::SIGTRAP && self.registers()?.rip == self.breakpoint {
                 return Ok(());
+            } else {
+                self.resume(signal)?;
             }
-            self.resume(libc::WSTOPSIG(status))?;
         }
+    }
+
+    fn trap_is_waiting(&self) -> Result<bool> {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid))?;
+        let waiting = (status.lines())
+            .find_map(|line| line.strip_prefix("SigPnd:"))
+            .context("no list of waiting signals")?;
+        let waiting = u64::from_str_radix(waiting.trim(), 16)?;
+        Ok(waiting >> (libc::SIGTRAP - 1) & 1 == 1)
     }
 
     fn wait_breakpoint(&mut self, deadline: Instant, calling: bool) -> Result<user_regs_struct> {
@@ -227,13 +285,7 @@ impl MainThread {
             if status >> 16 != 0 {
                 signal = 0;
             } else if signal == libc::SIGTRAP {
-                let mut regs: user_regs_struct = unsafe { mem::zeroed() };
-                ptrace(
-                    libc::PTRACE_GETREGS,
-                    self.pid,
-                    0,
-                    &mut regs as *mut _ as usize,
-                )?;
+                let regs = self.registers()?;
                 if regs.rip == self.breakpoint {
                     return Ok(regs);
                 }
@@ -407,6 +459,15 @@ mod tests {
                 .is_err()
         );
         drop(thread);
+
+        // A stage that never comes, as while the game is loading.
+        // Many times, since giving up just as the breakpoint is reached once killed the process.
+        for round in 0..300 {
+            let time = Duration::from_micros(2000 + round * 7);
+            let busy = MainThread::stop_within(pid, entry, 9, time);
+            let e = busy.err().unwrap();
+            assert!(e.is::<Busy>(), "round {round}: {e:?}");
+        }
 
         let before = read(&FRAMES);
         std::thread::sleep(Duration::from_millis(50));

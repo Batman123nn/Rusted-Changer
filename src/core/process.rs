@@ -14,6 +14,7 @@ pub struct Module {
     pub path: PathBuf,
 }
 
+/// True only for the exact argument, not for look-alikes such as `-insecure2`.
 fn has_insecure(cmdline: &[u8]) -> bool {
     cmdline.split(|b| *b == 0).any(|arg| arg == b"")
 }

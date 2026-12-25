@@ -8,15 +8,15 @@
 //! way until the game closes, also if this tool is killed. `Inventory::send_real` sends the equip
 //! changes instead, after taking our items out of the list.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
 
 use crate::{
-    choice::{Added, Choices},
-    loadout::{DESCRIBED, INVENTORY, Loadout, MUSIC_KIT},
+    choice::{Added, Choices, MUSIC_KIT},
+    loadout::{DESCRIBED, INVENTORY, Loadout},
     process::{Process, Writer},
     remote::{MainThread, SCRATCH},
     skin::{STAGE, is_gloves, is_knife},
@@ -107,9 +107,13 @@ fn message(added: &Added, id: u64, account: u32, position: u64) -> Vec<u8> {
     let attributes = if added.item == MUSIC_KIT {
         vec![(166, added.paint.to_le_bytes())]
     } else if added.paint != 0 {
-        [(6, added.paint as f32), (7, 0.0), (8, 0.01)]
-            .map(|(attribute, value)| (attribute, value.to_le_bytes()))
-            .into()
+        [
+            (6, added.paint as f32),
+            (7, added.seed.into()),
+            (8, added.wear),
+        ]
+        .map(|(attribute, value)| (attribute, value.to_le_bytes()))
+        .into()
     } else {
         vec![]
     };
@@ -147,7 +151,8 @@ fn real_changes(changes: &[[u8; CHANGE]]) -> Vec<[u8; CHANGE]> {
             if is_fake(new) {
                 let item = new as u16;
                 let plain = DESCRIBED | u64::from(item);
-                let is_gun = !is_knife(item) && !is_gloves(item) && item != MUSIC_KIT;
+                // Knives, gloves, agents and music kits have far higher numbers.
+                let is_gun = item < 100 && !is_knife(item);
                 if !is_gun || id(&change, 8) == plain {
                     return None;
                 }
@@ -183,6 +188,10 @@ pub struct Inventory {
     handled: u32,
     /// IDs the game did not take; asking again would only pause it again.
     refused: HashSet<u64>,
+    /// The wear and pattern each item was made with. They are not part of its ID.
+    looks: HashMap<u64, (f32, u16)>,
+    /// When an item was last replaced, which may take it out of its slot for a moment.
+    pub replaced: Option<Instant>,
 }
 
 impl Inventory {
@@ -212,6 +221,8 @@ impl Inventory {
             newest: (0, Instant::now()),
             handled: 0,
             refused: HashSet::new(),
+            looks: HashMap::new(),
+            replaced: None,
         })
     }
 
@@ -332,12 +343,22 @@ impl Inventory {
         let wanted: Vec<(u64, &Added)> = (choices.inventory.iter())
             .filter_map(|added| Some((fake_id(added)?, added)))
             .collect();
+        let look = |added: &Added| (added.wear, added.seed);
+        let outdated = |id: &u64, added: &Added| {
+            present.contains(id) && self.looks.get(id) != Some(&look(added))
+        };
         let add: Vec<_> = (wanted.iter().enumerate())
-            .filter(|(_, (id, _))| !present.contains(id) && !self.refused.contains(id))
+            .filter(|(_, (id, added))| !present.contains(id) || outdated(id, added))
+            .filter(|(_, (id, _))| !self.refused.contains(id))
             .collect();
         let extra: Vec<u64> = (present.iter().copied())
-            .filter(|id| !wanted.iter().any(|(wanted, _)| wanted == id))
+            .filter(|id| {
+                !wanted
+                    .iter()
+                    .any(|(w, added)| w == id && !outdated(w, added))
+            })
             .collect();
+        let replaces = add.iter().any(|(_, (id, _))| present.contains(id));
         let must_block =
             (!wanted.is_empty() || !present.is_empty()) && !is_blocked(game.bytes(self.sender)?)?;
         if add.is_empty() && extra.is_empty() && !must_block {
@@ -356,19 +377,7 @@ impl Inventory {
         // It may have been replaced before the game stopped.
         let cache = self.cache(game)?;
         let data = thread.scratch()?;
-        for &(place, &(id, added)) in &add {
-            let bytes = message(added, id, cache.owner as u32, 2000 + place as u64);
-            ensure!(bytes.len() as u64 <= SCRATCH, "the item is too big");
-            writer.write(data, &bytes)?;
-            let arguments = [
-                cache.address,
-                cache.notifier,
-                ITEM_TYPE.into(),
-                data,
-                bytes.len() as u64,
-            ];
-            thread.call(self.create, arguments, 0.0, write)?;
-        }
+        // Old ones first, since a replacement has the same ID.
         for id in extra {
             let mut bytes = Vec::new();
             field(&mut bytes, 1, id);
@@ -383,8 +392,24 @@ impl Inventory {
             ];
             thread.call(self.destroy, arguments, 0.0, write)?;
         }
+        for &(place, &(id, added)) in &add {
+            let bytes = message(added, id, cache.owner as u32, 2000 + place as u64);
+            ensure!(bytes.len() as u64 <= SCRATCH, "the item is too big");
+            writer.write(data, &bytes)?;
+            let arguments = [
+                cache.address,
+                cache.notifier,
+                ITEM_TYPE.into(),
+                data,
+                bytes.len() as u64,
+            ];
+            thread.call(self.create, arguments, 0.0, write)?;
+        }
         let present = Self::present(game, &cache)?;
         drop(thread);
+        if replaces {
+            self.replaced = Some(Instant::now());
+        }
         for (_, (id, added)) in add {
             if !present.contains(id) {
                 eprintln!(
@@ -392,6 +417,8 @@ impl Inventory {
                     added.item, added.paint
                 );
                 self.refused.insert(*id);
+            } else {
+                self.looks.insert(*id, look(added));
             }
         }
         Ok(present)
@@ -401,6 +428,7 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice::NEW;
 
     #[test]
     fn only_known_sender_code_is_accepted() {
@@ -427,6 +455,7 @@ mod tests {
             change(plain(42), ours(515), 3),
             change(plain(5028), ours(5030), 4),
             change(0, ours(1314), 5),
+            change(0, FAKE | 5601, 5), // an agent
             change(ours(61), 0xc_a850_a177, 6),
         ]);
         let expected = [
@@ -444,6 +473,8 @@ mod tests {
             paint: 44,
             rarity: 6,
             old_model: false,
+            wear: NEW,
+            seed: 0,
             loadout: [false; 2],
         };
         let id = fake_id(&added).unwrap();
@@ -459,6 +490,12 @@ mod tests {
         ];
         assert_eq!(bytes[..start.len()], start);
         assert_eq!(bytes.len(), start.len() + 20);
+        (added.seed, added.wear) = (661, 0.5);
+        let look = [
+            0x62, 0x08, 0x08, 0x07, 0x1a, 0x04, 0x00, 0x40, 0x25, 0x44, // 661.0
+            0x62, 0x08, 0x08, 0x08, 0x1a, 0x04, 0x00, 0x00, 0x00, 0x3f, // 0.5
+        ];
+        assert!(message(&added, id, 300, 2000).ends_with(&look));
         added.paint = 0;
         assert_eq!(message(&added, id, 300, 2000).len(), start.len() - 10);
         (added.item, added.paint) = (MUSIC_KIT, 108);

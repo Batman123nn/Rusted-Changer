@@ -3,12 +3,8 @@
 # Replacing a file drops its capability, so always build through this script.
 set -eu
 cd "$(dirname "$0")"
-dumper=${CS2_DUMPER:-../../cs2-dumper}
-[ -f "$dumper/config.json" ] || {
-    echo "cs2-dumper not found at $dumper. Get it with:" >&2
-    echo "  git clone -b linux https://github.com/a2x/cs2-dumper.git $dumper" >&2
-    exit 1
-}
+dumper=cs2-dumper
+[ -f "$dumper/Cargo.toml" ] || git submodule update --init "$dumper"
 cargo build --release
 (cd "$dumper" && cargo build --release)
 mkdir -p dist/offsets

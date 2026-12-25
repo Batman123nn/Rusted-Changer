@@ -26,8 +26,10 @@ pub enum Tab {
 
 #[derive(Debug)]
 pub struct Entry {
-    /// For a music kit, the paint is the number of the kit.
+    /// For a music kit, the paint is the number of the kit; for an agent, the number of the item.
     pub skin: Skin,
+    /// The lowest and highest wear this skin exists in.
+    pub wear: (f32, f32),
     /// Only for agents.
     pub model: Option<String>,
     pub name: String,
@@ -141,6 +143,14 @@ fn color(value: &Value) -> u32 {
     u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x969696)
 }
 
+fn wear(value: &Value) -> (f32, f32) {
+    let read = |name: &str| value[name].as_f64().map(|wear| wear.clamp(0., 1.) as f32);
+    match (read("min_float"), read("max_float")) {
+        (Some(low), Some(high)) if low < high => (low, high),
+        _ => (0., 1.),
+    }
+}
+
 fn picture(value: &Value) -> Picture {
     Picture {
         id: text(&value["id"]),
@@ -159,10 +169,8 @@ fn parse_music(bytes: &[u8]) -> Result<Vec<Kind>> {
         let name = text(&value["name"]);
         let name = name.rsplit(" | ").next().unwrap_or_default().to_owned();
         kits.entry(kit).or_insert_with(|| Entry {
-            skin: Skin {
-                paint: u32::from(kit),
-                old_model: false,
-            },
+            skin: Skin::new(kit.into(), false),
+            wear: wear(value),
             model: None,
             name,
             color: color(value),
@@ -193,10 +201,11 @@ fn parse_agents(bytes: &[u8]) -> Result<Vec<Kind>> {
             .filter(|value| value["team"]["id"] == team)
             .filter_map(|value| {
                 Some(Entry {
-                    skin: Skin {
-                        paint: 0,
-                        old_model: false,
-                    },
+                    skin: Skin::new(
+                        value["def_index"].as_str()?.parse::<u16>().ok()?.into(),
+                        false,
+                    ),
+                    wear: (0., 1.),
                     model: Some(value["model_player"].as_str()?.to_owned()),
                     name: text(&value["name"]),
                     color: color(value),
@@ -260,10 +269,8 @@ fn parse(bytes: &[u8]) -> Result<Vec<Kind>> {
             })
             .entries
             .push(Entry {
-                skin: Skin {
-                    paint,
-                    old_model: value["legacy_model"].as_bool().unwrap_or(false),
-                },
+                skin: Skin::new(paint, value["legacy_model"].as_bool().unwrap_or(false)),
+                wear: wear(value),
                 model: None,
                 name,
                 color: color(value),
@@ -315,7 +322,7 @@ mod tests {
         let list = br##"[
             {"id":"a","name":"AK-47 | Blue","weapon":{"weapon_id":7,"name":"AK-47"},
              "category":{"name":"Rifles"},"paint_index":"14","rarity":{"color":"#4b69ff"},
-             "legacy_model":true,"image":"https://x/a"},
+             "min_float":0.06,"max_float":0.8,"legacy_model":true,"image":"https://x/a"},
             {"id":"b","name":"AK-47 | Red","weapon":{"weapon_id":7,"name":"AK-47"},
              "category":{"name":"Rifles"},"paint_index":"15","rarity":{"color":"#eb4b4b"}},
             {"id":"c","name":"X Stiletto Knife | Doppler","phase":"Ruby",
@@ -333,6 +340,8 @@ mod tests {
         assert_eq!((ak.item, ak.tab), (7, Tab::Weapons));
         assert_eq!(ak.entries[0].name, "Red");
         assert!(ak.entries[1].skin.old_model);
+        assert_eq!(ak.entries[1].wear, (0.06, 0.8));
+        assert_eq!(ak.entries[0].wear, (0., 1.));
         let names: Vec<_> = kinds[1].entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Doppler Ruby", "Doppler Ruby (old)", "Vanilla"]);
         assert_eq!(kinds[1].entries[2].skin.paint, 0);
@@ -343,8 +352,9 @@ mod tests {
     fn agents_are_split_by_side() {
         let list = br##"[
             {"id":"agent-1","name":"A | X","team":{"id":"terrorists"},"rarity":{"color":"#d32ce6"},
+             "def_index":"4613",
              "model_player":"agents/models/a.vmdl"},
-            {"id":"agent-2","name":"B | Y","team":{"id":"counter-terrorists"},
+            {"id":"agent-2","name":"B | Y","team":{"id":"counter-terrorists"},"def_index":"5601",
              "rarity":{"color":"#eb4b4b"},"model_player":"agents/models/b.vmdl"}
         ]"##;
         let kinds = parse_agents(list).unwrap();
@@ -353,6 +363,7 @@ mod tests {
             kinds[1].entries[0].model.as_deref(),
             Some("agents/models/b.vmdl")
         );
+        assert_eq!(kinds[1].entries[0].skin.paint, 5601);
         assert!(parse_agents(b"[]").is_err());
     }
 

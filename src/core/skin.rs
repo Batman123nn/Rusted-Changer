@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    choice::Skin,
+    choice::{LAST_SEED, Skin},
     offsets::Offsets,
     process::{Process, Writer},
     remote::MainThread,
@@ -143,9 +143,15 @@ pub fn set_model(
 pub static CLICKS: AtomicU32 = AtomicU32::new(0);
 
 /// The game seems to reuse a finished paint with the same values, even one that came out
-/// unpainted. A slightly different wear after every click makes it paint again. Always looks new.
-fn wear(clicks: u32) -> f32 {
-    0.01 + (clicks % 40) as f32 * 0.001
+/// unpainted. A slightly different wear after every click, too little to see, makes it paint again.
+fn wear(wanted: f32, clicks: u32) -> f32 {
+    let step = (clicks % 40) as f32 * 0.0001;
+    let wanted = wanted.clamp(0.0, 1.0);
+    if wanted > 0.5 {
+        wanted - step
+    } else {
+        wanted + step
+    }
 }
 
 /// Adds the paint to an item's attribute list through the game's own function.
@@ -154,13 +160,14 @@ fn set_paint(
     writer: &Writer,
     functions: &Functions,
     list: u64,
-    paint: u32,
+    skin: &Skin,
 ) -> Result<()> {
     let name = thread.scratch()?;
+    let wear = wear(skin.wear, CLICKS.load(SeqCst));
     for (attribute, value) in [
-        (c"set item texture prefab", paint as f32),
-        (c"set item texture seed", 0.0),
-        (c"set item texture wear", wear(CLICKS.load(SeqCst))),
+        (c"set item texture prefab", skin.paint as f32),
+        (c"set item texture seed", skin.seed.min(LAST_SEED).into()),
+        (c"set item texture wear", wear),
     ] {
         writer.write(name, attribute.to_bytes_with_nul())?;
         thread.call(functions.set_attribute, [list, name], value, |a, b| {
@@ -306,7 +313,7 @@ pub fn apply_knife(
     writer.write(definition, &item.to_le_bytes())?;
     set_model(game, writer, offsets, knife, mesh_mask(&skin, true))?;
     writer.write(quality, &UNUSUAL.to_le_bytes())?;
-    set_paint(&mut thread, writer, functions, list, skin.paint)?;
+    set_paint(&mut thread, writer, functions, list, &skin)?;
     thread.call(functions.clear, [knife + functions.parts, 1], 0.0, write)?;
     thread.call(functions.build, [knife, 0], 0.0, write)?;
     refresh_name(&mut thread, writer, functions, view)
@@ -333,7 +340,7 @@ pub fn apply_gloves(
     let refresh = pawn + offsets.field("C_CSPlayerPawn", "m_bNeedToReApplyGloves")?;
 
     let mut thread = MainThread::stop_at(game.pid, functions.frame_stage_notify, STAGE)?;
-    set_paint(&mut thread, writer, functions, list, skin.paint)?;
+    set_paint(&mut thread, writer, functions, list, skin)?;
     writer.write(definition, &item.to_le_bytes())?;
     writer.write(initialized, &[1])?;
     for entity in [Some(pawn), arms].into_iter().flatten() {
@@ -361,7 +368,7 @@ pub fn apply(
     let list = view + offsets.field("C_EconItemView", "m_AttributeList")?;
     let mut thread = MainThread::stop_at(game.pid, functions.frame_stage_notify, STAGE)?;
     let write = |at: u64, bytes: &[u8]| writer.write(at, bytes);
-    set_paint(&mut thread, writer, functions, list, skin.paint)?;
+    set_paint(&mut thread, writer, functions, list, skin)?;
     for model in [Some(weapon), first_person].into_iter().flatten() {
         set_model(game, writer, offsets, model, mesh_mask(skin, false))?;
     }
@@ -377,10 +384,7 @@ mod tests {
 
     #[test]
     fn old_skins_use_the_old_model() {
-        let skin = |old_model| Skin {
-            paint: 44,
-            old_model,
-        };
+        let skin = |old_model| Skin::new(44, old_model);
         assert_eq!(mesh_mask(&skin(true), true), 2);
         assert_eq!(mesh_mask(&skin(true), false), 2);
         assert_eq!(mesh_mask(&skin(false), true), u64::MAX);
@@ -389,8 +393,13 @@ mod tests {
 
     #[test]
     fn every_click_changes_the_wear_a_little() {
-        assert_ne!(wear(1), wear(2));
-        assert!((0..100).all(|clicks| (0.01..0.07).contains(&wear(clicks))));
+        for wanted in [0.0, 0.01, 0.5, 1.0] {
+            assert_ne!(wear(wanted, 1), wear(wanted, 2));
+            for clicks in 0..100 {
+                let wear = wear(wanted, clicks);
+                assert!((wear - wanted).abs() < 0.0041 && (0.0..=1.0).contains(&wear));
+            }
+        }
     }
 
     #[test]

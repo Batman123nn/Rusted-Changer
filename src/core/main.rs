@@ -26,7 +26,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use choice::{Added, Choices, Skin};
+use choice::{Added, Choices, MUSIC_KIT, NEW, Skin};
 use offsets::Offsets;
 use process::Process;
 
@@ -76,10 +76,13 @@ fn use_equipped(choices: &mut Choices, equipped: &[(usize, u64)], team: usize) {
             continue;
         };
         let skin = Skin {
-            paint: added.paint,
-            old_model: added.old_model,
+            wear: added.wear,
+            seed: added.seed,
+            ..Skin::new(added.paint, added.old_model)
         };
-        if skin::is_knife(added.item) {
+        if let Some(model) = choices.agent_models.get(&added.item) {
+            choices.agents[usize::from(team == 3)] = Some(model.clone());
+        } else if skin::is_knife(added.item) {
             choices.knife = Some((added.item, skin));
         } else if skin::is_gloves(added.item) {
             choices.gloves = Some((added.item, skin));
@@ -87,6 +90,13 @@ fn use_equipped(choices: &mut Choices, equipped: &[(usize, u64)], team: usize) {
             choices.weapons.insert(added.item, skin);
         }
     }
+}
+
+/// The number of the music kit among the equipped items of ours.
+fn equipped_kit(equipped: &[(usize, u64)]) -> Option<u16> {
+    (equipped.iter())
+        .find(|(_, id)| *id as u16 == MUSIC_KIT)
+        .map(|(_, id)| (id >> 16) as u16)
 }
 
 /// Uses the saved offsets if they fit the running game; `fresh` reads them again anyway.
@@ -159,13 +169,22 @@ fn run(game: &Process, offsets: &Offsets, report: &mut Report) -> Result<()> {
         }
         // Valve's answer to an equip change also puts the plain gun back in its slot.
         let settled = items_since.is_some_and(|t| t.elapsed() > Duration::from_secs(10))
-            && sent.is_none_or(|t| t.elapsed() > Duration::from_secs(10));
-        if let Some(kit) = choices.music {
+            && [sent, inventory.as_ref().and_then(|found| found.replaced)]
+                .into_iter()
+                .flatten()
+                .all(|t| t.elapsed() > Duration::from_secs(10));
+        let has = |kit: u16| {
+            let mut list = choices.inventory.iter();
+            list.any(|added| (added.item, added.paint) == (MUSIC_KIT, kit.into()))
+        };
+        if let Some(kit) = choices.music.filter(|kit| !has(*kit)) {
             choices.inventory.push(Added {
-                item: loadout::MUSIC_KIT,
+                item: MUSIC_KIT,
                 paint: kit.into(),
                 rarity: 3,
                 old_model: false,
+                wear: NEW,
+                seed: 0,
                 loadout: [false; 2],
             });
         }
@@ -200,6 +219,8 @@ fn run(game: &Process, offsets: &Offsets, report: &mut Report) -> Result<()> {
                         sent = Some(Instant::now());
                     }
                 }
+                // Still loading, which can take longer than we wait. Tried again in a second.
+                Err(e) if e.is::<remote::Busy>() => {}
                 Err(e) => {
                     // Do not keep calling into a game that fails; skins still work.
                     eprintln!("stopped changing the inventory: {e:#}");
@@ -226,7 +247,7 @@ fn run(game: &Process, offsets: &Offsets, report: &mut Report) -> Result<()> {
             && let Ok(now) = game.u16(place)
         {
             let own = music_done.filter(|done| done.0 == place).map(|done| done.1);
-            match (choices.music, own) {
+            match (equipped_kit(&equipped).or(choices.music), own) {
                 (Some(kit), _) if kit != now => {
                     writer.write(place, &kit.to_le_bytes())?;
                     music_done = Some((place, own.unwrap_or(now)));
@@ -383,7 +404,9 @@ fn main() -> Result<()> {
         match prepare(dir, &mut report, failures > 0) {
             Err(e) => report.send("status", format!("{e:#}")),
             Ok((game, offsets)) => {
-                if let Err(e) = run(&game, &offsets, &mut report)
+                let result = run(&game, &offsets, &mut report);
+                if let Err(e) = result
+                    && !e.is::<remote::Busy>()
                     && game.is_running()
                 {
                     eprintln!("{e:#}");
@@ -411,15 +434,14 @@ mod tests {
 
     #[test]
     fn equipped_items_are_used_on_their_side_only() {
-        let skin = |paint| Skin {
-            paint,
-            old_model: true,
-        };
+        let skin = |paint| Skin::new(paint, true);
         let added = |item, paint| Added {
             item,
             paint,
             rarity: 6,
             old_model: true,
+            wear: NEW,
+            seed: 0,
             loadout: [false; 2],
         };
         let mut choices = Choices {
@@ -443,5 +465,14 @@ mod tests {
         let two = [(3, id(&added(507, 417))), (3, id(&added(515, 421)))];
         use_equipped(&mut choices, &two, 3);
         assert_eq!(choices.knife, Some((515, skin(421))));
+        let agent = added(5601, 0);
+        choices.inventory.push(agent);
+        choices.agent_models.insert(5601, "model".into());
+        use_equipped(&mut choices, &[(3, id(&agent))], 3);
+        assert_eq!(choices.agents, [None, Some("model".into())]);
+        assert!(!choices.weapons.contains_key(&5601));
+        assert_eq!(equipped_kit(&equipped), None);
+        let kit = id(&added(MUSIC_KIT, 39));
+        assert_eq!(equipped_kit(&[(2, equipped[0].1), (0, kit)]), Some(39));
     }
 }
