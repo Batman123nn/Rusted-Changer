@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::process::Process;
+use crate::process::{CLIENT, ENGINE, Process};
 
 pub struct Offsets {
     info: Value,
@@ -35,7 +35,7 @@ impl Offsets {
         Ok(Self {
             info: read("info.json")?,
             globals: read("offsets.json")?,
-            classes: read("libclient_so.json")?,
+            classes: read(&format!("{}.json", CLIENT.replace(".", "_")))?,
         })
     }
 
@@ -46,7 +46,7 @@ impl Offsets {
     }
 
     pub fn field(&self, class: &str, field: &str) -> Result<u64> {
-        self.classes["libclient.so"]["classes"][class]["fields"][field]
+        self.classes[CLIENT]["classes"][class]["fields"][field]
             .as_u64()
             .with_context(|| format!("offset {class}::{field} is missing from the dump"))
     }
@@ -59,9 +59,9 @@ impl Offsets {
         let timestamp = self.info["timestamp"]
             .as_str()
             .context("dump has no timestamp")?;
-        let engine = game.module("libengine2.so")?.base;
-        let running = game.u32(engine + self.global("libengine2.so", "dwBuildNumber")?)?;
-        let installed = fs::metadata(game.module("libclient.so")?.path)?.modified()?;
+        let engine = game.module(ENGINE)?.base;
+        let running = game.u32(engine + self.global(ENGINE, "dwBuildNumber")?)?;
+        let installed = fs::metadata(game.module(CLIENT)?.path)?.modified()?;
         check(dumped, running.into(), timestamp.parse()?, installed.into())
     }
 }

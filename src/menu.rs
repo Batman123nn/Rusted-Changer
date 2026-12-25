@@ -10,12 +10,14 @@ use std::{
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle, ScrollStrategy, Size,
-    Stateful, Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, img, layer_shell::*, linear_color_stop,
-    linear_gradient, point, prelude::*, px, retain_all, rgb, uniform_list,
+    App, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle, ScrollStrategy, Size, Stateful, Task,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    retain_all, rgb, uniform_list,
 };
+#[cfg(target_os = "linux")]
+use gpui::{Bounds, layer_shell::*};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -164,10 +166,13 @@ pub struct Settings {
 
 impl Settings {
     fn path() -> Result<PathBuf> {
+        #[cfg(target_os = "linux")]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))
             .context("HOME is not set")?;
+        #[cfg(windows)]
+        let base = PathBuf::from(std::env::var_os("APPDATA").context("APPDATA is not set")?);
         Ok(base.join("SkinChanger").join("settings.json"))
     }
 
@@ -220,13 +225,22 @@ pub fn open(menu: Entity<Menu>, cx: &mut App) -> Task<Result<WindowHandle<Menu>>
     cx.open_window(
         WindowOptions {
             titlebar: None,
+            #[cfg(target_os = "linux")]
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: point(px(0.), px(0.)),
                 // Filled in by the desktop, since the surface is tied to every edge.
                 size: Size::default(),
             })),
+            // The whole main screen, like the Linux surface tied to every edge.
+            #[cfg(windows)]
+            window_bounds: cx
+                .primary_display()
+                .map(|display| WindowBounds::Windowed(display.bounds())),
             app_id: Some("skinchanger".into()),
             window_background: WindowBackgroundAppearance::Transparent,
+            #[cfg(windows)]
+            kind: WindowKind::PopUp,
+            #[cfg(target_os = "linux")]
             kind: WindowKind::LayerShell(LayerShellOptions {
                 namespace: "skinchanger".into(),
                 layer: Layer::Overlay,

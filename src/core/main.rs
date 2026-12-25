@@ -28,7 +28,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use choice::{Added, Choices, MUSIC_KIT, NEW, Skin};
 use offsets::Offsets;
-use process::Process;
+use process::{CLIENT, Process};
 
 static CHOICES: Mutex<Option<Choices>> = Mutex::new(None);
 static MENU_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -63,7 +63,7 @@ fn dump_offsets(dir: &Path) -> Result<()> {
         .current_dir(dir) // it reads config.json from the current folder
         .stdin(Stdio::null())
         .output()
-        .context("cannot run cs2-dumper; build with ./build.sh")?;
+        .context("cannot run cs2-dumper; build with the build script")?;
     ensure!(output.status.success(), "waiting for CS2 to finish loading");
     Ok(())
 }
@@ -103,7 +103,7 @@ fn equipped_kit(equipped: &[(usize, u64)]) -> Option<u16> {
 fn prepare(dir: &Path, report: &mut Report, fresh: bool) -> Result<(Process, Offsets)> {
     let game = Process::attach()?;
     game.require_insecure()?;
-    game.module("libclient.so").context("CS2 is starting")?;
+    game.module(CLIENT).context("CS2 is starting")?;
     let saved = || {
         let offsets = Offsets::load(&dir.join("offsets"))?;
         offsets.require_current(&game)?;

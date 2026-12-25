@@ -1,13 +1,22 @@
 //! Finding the player and their weapons in the running game.
 use anyhow::{Context, Result};
 
-use crate::{offsets::Offsets, process::Process};
+use crate::{
+    offsets::Offsets,
+    process::{CLIENT, Process},
+};
+
+/// Where the entity list keeps its table of chunks.
+#[cfg(target_os = "linux")]
+const CHUNKS: u64 = 0;
+#[cfg(windows)]
+const CHUNKS: u64 = 0x10;
 
 /// Same lookup as the game's own code: chunks of 512 entries of 0x70 bytes, each entry
 /// holding the entity pointer at +0 and its full handle at +0x10.
 pub fn entity(game: &Process, list: u64, handle: u32) -> Result<u64> {
     let index = u64::from(handle & 0x7fff);
-    let chunk = game.u64(list + 8 * (index >> 9))?;
+    let chunk = game.u64(list + CHUNKS + 8 * (index >> 9))?;
     let entry = chunk + 0x70 * (index & 0x1ff);
     let stored = game.u32(entry + 0x10)?;
     anyhow::ensure!(
@@ -28,7 +37,7 @@ pub fn peek(game: &Process, args: &[String]) -> Result<()> {
     let [length, base, path @ ..] = args else {
         anyhow::bail!("usage: skinchanger-core peek <length> <module or address> <offset>...");
     };
-    let mut address = if base.ends_with(".so") {
+    let mut address = if base.ends_with(".so") || base.ends_with(".dll") {
         game.module(base)?.base
     } else {
         hex(base)?
@@ -51,10 +60,9 @@ pub fn peek(game: &Process, args: &[String]) -> Result<()> {
 
 /// The local player's pawn while alive, and the entity list it lives in.
 pub fn player(game: &Process, offsets: &Offsets) -> Result<(u64, u64)> {
-    let client = game.module("libclient.so")?.base;
-    let list = game.u64(client + offsets.global("libclient.so", "dwEntityList")?)?;
-    let controller =
-        game.u64(client + offsets.global("libclient.so", "dwLocalPlayerController")?)?;
+    let client = game.module(CLIENT)?.base;
+    let list = game.u64(client + offsets.global(CLIENT, "dwEntityList")?)?;
+    let controller = game.u64(client + offsets.global(CLIENT, "dwLocalPlayerController")?)?;
     anyhow::ensure!(controller != 0, "not in a match");
     let alive = game.u16(controller + offsets.field("CCSPlayerController", "m_bPawnIsAlive")?)?;
     anyhow::ensure!(alive & 0xff == 1, "not alive");
@@ -119,9 +127,8 @@ pub fn model(game: &Process, offsets: &Offsets, entity: u64) -> Result<String> {
 
 /// Where the player's music kit number is stored.
 pub fn music_kit(game: &Process, offsets: &Offsets) -> Result<u64> {
-    let client = game.module("libclient.so")?.base;
-    let controller =
-        game.u64(client + offsets.global("libclient.so", "dwLocalPlayerController")?)?;
+    let client = game.module(CLIENT)?.base;
+    let controller = game.u64(client + offsets.global(CLIENT, "dwLocalPlayerController")?)?;
     let services =
         game.u64(controller + offsets.field("CCSPlayerController", "m_pInventoryServices")?)?;
     anyhow::ensure!(services != 0, "no inventory yet");
@@ -137,7 +144,10 @@ pub fn arms(game: &Process, offsets: &Offsets, list: u64, pawn: u64) -> Result<u
 /// True while the game has a glove model for this player.
 pub fn has_gloves(game: &Process, list: u64, pawn: u64) -> bool {
     // Not in the dump; a wrong value only means the gloves are put on again every second.
+    #[cfg(target_os = "linux")]
     const GLOVE_MODEL: u64 = 0x1580;
+    #[cfg(windows)]
+    const GLOVE_MODEL: u64 = 0x15f8;
     game.u32(pawn + GLOVE_MODEL)
         .is_ok_and(|handle| entity(game, list, handle).is_ok_and(|gloves| gloves != 0))
 }

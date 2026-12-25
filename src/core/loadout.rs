@@ -10,15 +10,22 @@ use anyhow::{Result, ensure};
 use crate::{
     choice::{Added, Choices, MUSIC_KIT},
     inventory::{fake_id, is_fake},
-    process::{Process, Writer},
+    process::{CLIENT, Process, Writer},
     skin::{is_gloves, is_knife},
 };
 
 // The menu music asking the inventory manager for team 0, slot 54.
+#[cfg(target_os = "linux")]
 const ASK_FOR_KIT: &str =
     "E8 ? ? ? ? 48 8D 0D ? ? ? ? BA 36 00 00 00 31 F6 48 89 C7 E8 ? ? ? ? 4C 8B AB";
+#[cfg(windows)]
+const ASK_FOR_KIT: &str =
+    "E8 ? ? ? ? 4C 8D 0D ? ? ? ? 33 D2 41 B8 36 00 00 00 48 8B C8 E8 ? ? ? ? 48 8B D8";
 /// Not in the dump; `slots` checks what it finds there.
+#[cfg(target_os = "linux")]
 pub const INVENTORY: u64 = 0x12c818;
+#[cfg(windows)]
+pub const INVENTORY: u64 = 0x528d0;
 const LOADOUT: u64 = 0x90;
 const TEAMS: usize = 4;
 const SLOTS: usize = 58;
@@ -149,7 +156,7 @@ pub struct Loadout {
 
 impl Loadout {
     pub fn find(game: &Process) -> Result<Self> {
-        let call = game.find_code("libclient.so", ASK_FOR_KIT)?;
+        let call = game.find_code(CLIENT, ASK_FOR_KIT)?;
         let relative = |at: u64| -> Result<u64> {
             Ok((at + 4).wrapping_add_signed((game.u32(at)? as i32).into()))
         };
