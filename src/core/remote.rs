@@ -1,21 +1,29 @@
 //! Runs game functions on the game's own main thread. The thread is stopped at the start of
 //! `FrameStageNotify`, so our call behaves as if the game had made it just before.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use std::collections::BTreeMap;
-use std::{
-    io, mem,
-    ptr::null_mut,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::{io, mem, ptr::null_mut, time::Instant};
 
+#[cfg(target_os = "linux")]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "linux")]
 use libc::{c_int, c_long, c_uint, c_void, pid_t, user_regs_struct};
 
+#[cfg(windows)]
+#[path = "remote_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
 const RED_ZONE: u64 = 128;
 /// Bytes on the stopped thread's stack that a caller may fill for the length of a call.
 pub const SCRATCH: u64 = 0x200;
 
+#[cfg(target_os = "linux")]
 fn ptrace(request: c_uint, pid: pid_t, address: usize, data: usize) -> io::Result<c_long> {
     let result = unsafe { libc::ptrace(request, pid, address as *mut c_void, data as *mut c_void) };
     if result == -1 {
@@ -47,10 +55,12 @@ impl std::fmt::Display for TimedOut {
 }
 impl std::error::Error for TimedOut {}
 
+#[cfg(target_os = "linux")]
 fn debug_register(index: usize) -> usize {
     mem::offset_of!(libc::user, u_debugreg) + index * 8
 }
 
+#[cfg(target_os = "linux")]
 pub struct MainThread {
     pid: pid_t,
     breakpoint: u64,
@@ -59,6 +69,7 @@ pub struct MainThread {
     running: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl MainThread {
     fn attach(pid: u32, breakpoint: u64) -> Result<Self> {
         let pid = pid as pid_t;
@@ -307,6 +318,7 @@ impl MainThread {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for MainThread {
     fn drop(&mut self) {
         // A breakpoint left behind would kill the game, so clear it before detaching.
@@ -326,6 +338,7 @@ impl Drop for MainThread {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Keeps Ctrl+C from ending the tool while the game thread is stopped.
 pub fn block_signals() {
     unsafe {
@@ -338,6 +351,7 @@ pub fn block_signals() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// True once a blocked Ctrl+C is waiting.
 pub fn stop_requested() -> bool {
     unsafe {
@@ -349,7 +363,7 @@ pub fn stop_requested() -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::{
         fs::File,

@@ -8,28 +8,60 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     choice::{LAST_SEED, Skin},
     offsets::Offsets,
-    process::{Process, Writer},
+    process::{CLIENT, Process, Writer},
     remote::MainThread,
 };
 
+#[cfg(target_os = "linux")]
 const FRAME_STAGE_NOTIFY: &str =
     "55 48 89 E5 41 56 41 55 41 54 49 89 FC 53 89 F3 48 83 EC 10 48 8B BF ? ? ? ?";
+#[cfg(windows)]
+const FRAME_STAGE_NOTIFY: &str =
+    "48 89 5C 24 18 48 89 6C 24 20 57 48 83 EC 40 48 8B F9 33 ED 48 8B 89 ? ? ? ? 8B DA";
 // Inside the game's own refresh loop: `clear(weapon + parts, 1); build(weapon, force);`
+#[cfg(target_os = "linux")]
 const REFRESH_ONE: &str = "48 8D BB ? ? ? ? BE 01 00 00 00 E8 ? ? ? ? 44 89 EE 48 89 DF E8 ? ? ? ?";
+#[cfg(windows)]
+const REFRESH_ONE: &str = "48 8D 8B ? ? ? ? B2 01 E8 ? ? ? ? 33 D2 48 8B CB E8";
 // `CAttributeList::SetOrAddAttributeValueByName(list, name, value)`.
+#[cfg(target_os = "linux")]
 const SET_ATTRIBUTE: &str = "55 48 89 E5 41 57 41 56 41 55 41 54 49 89 F4 53 48 89 FB 48 83 EC 48 F3 0F 11 45 BC E8 ? ? ? ? 4C 89 E6 48 8B 78 08 E8";
+#[cfg(windows)]
+const SET_ATTRIBUTE: &str = "48 89 5C 24 08 48 89 74 24 10 55 57 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 48 8B 1D ? ? ? ? 4C 8D 35 ? ? ? ? 45 33 FF 0F 29 74 24 70 48 8D 35 ? ? ? ? 0F 28 F2";
 
 // `ChangeSubclass(entity, name)`: new data and model. Works on client-only entities.
+#[cfg(target_os = "linux")]
 const CHANGE_SUBCLASS: &str = "55 48 89 E5 41 57 49 89 F7 41 56 41 55 41 54 53 48 89 FB 48 81 EC A8 00 00 00 E8 ? ? ? ? 84 C0 0F 84 ? ? ? ? 48 8D 05 ? ? ? ? 48 89 DF 4C 8B 20 48 8B 03 FF 90";
+#[cfg(windows)]
+const CHANGE_SUBCLASS: &str = "48 89 5C 24 18 57 48 83 EC 20 48 8B DA 48 8B F9 E8 ? ? ? ? 84 C0 0F 84 ? ? ? ? 48 8B 07 48 8B CF";
 // `SetModel(entity, name)`, which finds the model itself.
+#[cfg(target_os = "linux")]
 const SET_MODEL: &str = "55 48 89 E5 53 48 89 FB 48 83 EC 08 48 8D 05 ? ? ? ? 48 8B 38 48 8B 07 FF 50 68 48 89 DF 48 8B 5D F8 C9 48 89 C6 E9";
+#[cfg(windows)]
+const SET_MODEL: &str = "40 53 48 83 EC 20 48 8B D9 4C 8B C2 48 8B 0D ? ? ? ? 48 8D 54 24 40 48 8B 01 FF 50 ? 48 8B 54 24 40 48 8B CB E8";
 // `ShowDefaultGloves(entity, show)`: the bare or standard hands that are part of the model.
+#[cfg(target_os = "linux")]
 const DEFAULT_GLOVES: &str = "48 85 FF 0F 84 ? ? ? ? 55 48 89 E5 41 55 41 54 41 89 F4 53 48 89 FB 48 83 EC 18 8B 35 ? ? ? ? E8 ? ? ? ? 83 F8 FF 74 ? 45 84 E4 0F 85";
+#[cfg(windows)]
+const DEFAULT_GLOVES: &str = "48 85 C9 0F 84 ? ? ? ? 48 89 5C 24 08 48 89 7C 24 10 55 48 8B EC 48 83 EC 30 0F B6 DA 48 8B F9 8B 15 ? ? ? ? E8 ? ? ? ? 83 F8 FF";
 // `ForgetDescription(item)`: frees the item's stored name; the game makes a new one when needed.
+#[cfg(target_os = "linux")]
 const FORGET_NAME: &str = "55 48 89 E5 41 56 41 55 41 54 53 4C 8B A7 ? ? ? ? 4D 85 E4 0F 84 ? ? ? ? 48 8D 05 ? ? ? ? 49 89 FD 41 C7 44 24 40 00 00 00 00";
+/// Windows has no `ForgetDescription`: where the item keeps its description, which the game
+/// makes again while there is none. Not in the dump.
+#[cfg(windows)]
+const DESCRIPTION: u64 = 0x200;
 // In the weapon list's update: `if (!rebuild) ...`, a flag for building the whole list again.
+#[cfg(target_os = "linux")]
 const REBUILD_HUD: &str =
     "0F 82 ? ? ? ? 80 3D ? ? ? ? 00 49 89 FF F3 0F 58 05 ? ? ? ? F3 0F 11 87 ? ? ? ? 0F 85";
+#[cfg(windows)]
+const REBUILD_HUD: &str = "0F 82 ? ? ? ? 80 3D ? ? ? ? 00 F3 0F 58 05 ? ? ? ? F3 0F 11 41 ? 74";
+/// Where `REFRESH_ONE` has its call to `clear` and its call to `build`.
+#[cfg(target_os = "linux")]
+const REFRESH_CALLS: (u64, u64) = (12, 23);
+#[cfg(windows)]
+const REFRESH_CALLS: (u64, u64) = (9, 19);
 /// Where `CHANGE_SUBCLASS` holds the vtable offset of the "subclass changed" handler.
 const HANDLER_OFFSET: u64 = 0xb0;
 /// The `FrameStageNotify` stage at which the game is stopped.
@@ -50,6 +82,7 @@ pub struct Functions {
 
 /// The names and icons in the weapon list on the screen.
 struct Names {
+    #[cfg(target_os = "linux")]
     forget: u64,
     rebuild: u64,
 }
@@ -57,10 +90,11 @@ struct Names {
 impl Names {
     fn find(game: &Process) -> Result<Self> {
         // `cmp byte [rip + distance], 0` is 7 bytes long.
-        let compare = game.find_code("libclient.so", REBUILD_HUD)? + 6;
+        let compare = game.find_code(CLIENT, REBUILD_HUD)? + 6;
         let distance = game.u32(compare + 2)? as i32;
         Ok(Self {
-            forget: game.find_code("libclient.so", FORGET_NAME)?,
+            #[cfg(target_os = "linux")]
+            forget: game.find_code(CLIENT, FORGET_NAME)?,
             rebuild: (compare + 7).wrapping_add_signed(distance.into()),
         })
     }
@@ -68,6 +102,7 @@ impl Names {
 
 /// The game names a weapon when the player gets it, before we paint it. Makes it look again.
 fn refresh_name(
+    game: &Process,
     thread: &mut MainThread,
     writer: &Writer,
     functions: &Functions,
@@ -76,26 +111,45 @@ fn refresh_name(
     let Some(names) = &functions.names else {
         return Ok(());
     };
-    thread.call(names.forget, [item], 0.0, |a, b| writer.write(a, b))?;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = game;
+        thread.call(names.forget, [item], 0.0, |a, b| writer.write(a, b))?;
+    }
+    #[cfg(windows)]
+    {
+        let description = game.u64(item + DESCRIPTION)?;
+        if description != 0 {
+            // Its own destructor, `(this, 1)` also frees it. It begins by emptying +0x40.
+            let destroy = game.u64(game.u64(description)?)?;
+            let code: [u8; 32] = game.bytes(destroy)?;
+            anyhow::ensure!(
+                code.windows(3).any(|at| at == [0x89, 0x71, 0x40]),
+                "the item description is not where it was"
+            );
+            writer.write(item + DESCRIPTION, &0u64.to_le_bytes())?;
+            thread.call(destroy, [description, 1], 0.0, |a, b| writer.write(a, b))?;
+        }
+    }
     writer.write(names.rebuild, &[1])
 }
 
 impl Functions {
     pub fn find(game: &Process) -> Result<Self> {
-        let refresh = game.find_code("libclient.so", REFRESH_ONE)?;
+        let refresh = game.find_code(CLIENT, REFRESH_ONE)?;
         // A call's target is relative to the end of its 5 bytes.
         let target = |call: u64| -> Result<u64> {
             Ok((call + 5).wrapping_add_signed((game.u32(call + 1)? as i32).into()))
         };
         Ok(Self {
-            frame_stage_notify: game.find_code("libclient.so", FRAME_STAGE_NOTIFY)?,
+            frame_stage_notify: game.find_code(CLIENT, FRAME_STAGE_NOTIFY)?,
             parts: game.u32(refresh + 3)?.into(),
-            clear: target(refresh + 12)?,
-            build: target(refresh + 23)?,
-            set_attribute: game.find_code("libclient.so", SET_ATTRIBUTE)?,
-            change_subclass: game.find_code("libclient.so", CHANGE_SUBCLASS)?,
-            set_model: game.find_code("libclient.so", SET_MODEL)?,
-            default_gloves: game.find_code("libclient.so", DEFAULT_GLOVES)?,
+            clear: target(refresh + REFRESH_CALLS.0)?,
+            build: target(refresh + REFRESH_CALLS.1)?,
+            set_attribute: game.find_code(CLIENT, SET_ATTRIBUTE)?,
+            change_subclass: game.find_code(CLIENT, CHANGE_SUBCLASS)?,
+            set_model: game.find_code(CLIENT, SET_MODEL)?,
+            default_gloves: game.find_code(CLIENT, DEFAULT_GLOVES)?,
             names: Names::find(game)
                 .inspect_err(|e| eprintln!("weapon names on the screen stay: {e:#}"))
                 .ok(),
@@ -316,7 +370,28 @@ pub fn apply_knife(
     set_paint(&mut thread, writer, functions, list, &skin)?;
     thread.call(functions.clear, [knife + functions.parts, 1], 0.0, write)?;
     thread.call(functions.build, [knife, 0], 0.0, write)?;
-    refresh_name(&mut thread, writer, functions, view)
+    refresh_name(game, &mut thread, writer, functions, view)
+}
+
+/// The game skips setting a body group to the choice it already holds, even after a new model
+/// (a team switch) shows its default hands again; forgetting the choice makes hiding them work.
+#[cfg(windows)]
+fn forget_hands_choice(
+    game: &Process,
+    writer: &Writer,
+    offsets: &Offsets,
+    entity: u64,
+) -> Result<()> {
+    let choices = entity + offsets.field("C_BaseModelEntity", "m_bodyGroupChoices")?;
+    let count = game.u32(choices + 0xc)? & 0x7fff_ffff;
+    let list = game.u64(choices + 0x10)?;
+    // Entries of 32 bytes: the group's name at +0x10, its choice at +0x18.
+    for entry in (0..u64::from(count.min(64))).map(|i| list + 32 * i) {
+        if game.bytes::<22>(game.u64(entry + 0x10)?)? == *b"first_or_third_person\0" {
+            writer.write(entry + 0x18, &(-1i32).to_le_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 /// Swaps the player's gloves. The game replaces the model itself once the flag is set, but
@@ -343,6 +418,10 @@ pub fn apply_gloves(
     set_paint(&mut thread, writer, functions, list, skin)?;
     writer.write(definition, &item.to_le_bytes())?;
     writer.write(initialized, &[1])?;
+    #[cfg(windows)]
+    for entity in [Some(pawn), arms].into_iter().flatten() {
+        forget_hands_choice(game, writer, offsets, entity)?;
+    }
     for entity in [Some(pawn), arms].into_iter().flatten() {
         thread.call(functions.default_gloves, [entity, 0], 0.0, |a, b| {
             writer.write(a, b)
@@ -375,7 +454,7 @@ pub fn apply(
     clear_first_person(&mut thread, writer, functions, first_person)?;
     thread.call(functions.clear, [weapon + functions.parts, 1], 0.0, write)?;
     thread.call(functions.build, [weapon, 0], 0.0, write)?;
-    refresh_name(&mut thread, writer, functions, view)
+    refresh_name(game, &mut thread, writer, functions, view)
 }
 
 #[cfg(test)]

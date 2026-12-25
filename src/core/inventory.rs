@@ -17,36 +17,77 @@ use anyhow::{Result, ensure};
 use crate::{
     choice::{Added, Choices, MUSIC_KIT},
     loadout::{DESCRIBED, INVENTORY, Loadout},
-    process::{Process, Writer},
+    process::{CLIENT, Process, Writer},
     remote::{MainThread, SCRATCH},
     skin::{STAGE, is_gloves, is_knife},
 };
 
 /// `Create(cache, notifier, type, data, size)`.
+#[cfg(target_os = "linux")]
 const CREATE: &str = "55 48 89 E5 41 56 45 89 C6 41 55 49 89 CD 41 54 49 89 F4 89 D6 53 48 89 FB 48 83 EC 20 E8 ? ? ? ? 48 8D 4D DF";
-/// `Destroy(items, owner, owner type, notifier, data, size)`.
+#[cfg(windows)]
+const CREATE: &str = "48 89 5C 24 10 48 89 7C 24 18 4C 89 64 24 20 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 4C 8B FA 49 8B D9 41 8B D0 4C 8B F1";
+/// `Destroy(items, owner, owner type, notifier, data, size)`; on Windows
+/// `Destroy(cache, notifier, type, data, size)`.
+#[cfg(target_os = "linux")]
 const DESTROY: &str = "55 48 89 E5 41 57 49 89 F7 4C 89 C6 41 56 49 89 D6 44 89 CA 41 55 41 54 4C 8D 65 80 53 48 89 FB";
+#[cfg(windows)]
+const DESTROY: &str = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 81 EC 90 00 00 00 48 8B EA 49 8B F9 41 8B D0 48 8B D9";
 /// Calls the function that returns the connection to Steam's item server.
+#[cfg(target_os = "linux")]
 const GET_CLIENT: &str = "41 BC 01 00 00 00 E8 ? ? ? ? 48 8B B5 ? ? ? ? 48 89 C7 E8 ? ? ? ? E8";
+#[cfg(windows)]
+const GET_CLIENT: &str = "E8 ? ? ? ? 45 33 C0 48 8B CE 48 8B D8 48 8D 50 38";
 /// `SendEquipChanges(manager, shuffle)`, message 2531 or 2532. The first 4 bytes are replaced.
+#[cfg(target_os = "linux")]
 const SENDER: &str = "? ? ? ? 48 89 E5 41 57 81 C6 E3 09 00 00";
+#[cfg(windows)]
+const SENDER: &str = "? ? ? ? 48 81 EC A0 00 00 00 48 89 68 08 48 89 78 18 4C 89 60 F0 4C 89 70 E8 4C 8B F1 41 0F B6 D0 48 8D 48 B8 81 C2 E3 09 00 00";
+/// Where `GET_CLIENT` has the getter's address.
+#[cfg(target_os = "linux")]
+const GET_CLIENT_CALL: u64 = 7;
+#[cfg(windows)]
+const GET_CLIENT_CALL: u64 = 1;
 /// `push rbp; movzx esi, dl`
+#[cfg(target_os = "linux")]
 const SENDS: [u8; 4] = [0x55, 0x0f, 0xb6, 0xf2];
+/// `mov rax, rsp; push rbx`
+#[cfg(windows)]
+const SENDS: [u8; 4] = [0x48, 0x8b, 0xc4, 0x53];
 /// `xor eax, eax; ret; nop`
 const BLOCKED: [u8; 4] = [0x31, 0xc0, 0xc3, 0x90];
 /// Where the sender's own code names the list of changes in the inventory manager.
+#[cfg(target_os = "linux")]
 const NAMES_COUNT: u64 = 0x9d;
+#[cfg(target_os = "linux")]
 const NAMES_LIST: u64 = 0xa8;
+#[cfg(target_os = "linux")]
 const COUNT: u64 = 0x130;
+#[cfg(target_os = "linux")]
 const LIST: u64 = 0x138;
+#[cfg(windows)]
+const NAMES_COUNT: u64 = 0xb7;
+#[cfg(windows)]
+const NAMES_LIST: u64 = 0xae;
+#[cfg(windows)]
+const COUNT: u64 = 0x120;
+#[cfg(windows)]
+const LIST: u64 = 0x128;
 /// Side, slot, old ID, new ID, sequence number.
 const CHANGE: usize = 32;
 const NEW_ID: usize = 16;
 const SEQUENCE: usize = 24;
 
 // Not in the dump; `Cache::read` checks that they fit together.
+#[cfg(target_os = "linux")]
 const NOTIFIER: u64 = 0xa0;
+#[cfg(target_os = "linux")]
 const LISTENERS: u64 = 0x3e8;
+// On Windows the item server client itself is the notifier.
+#[cfg(windows)]
+const NOTIFIER: u64 = 0;
+#[cfg(windows)]
+const LISTENERS: u64 = 0x378;
 const OWNER: u64 = 0x10;
 const CACHE: u64 = 0x68;
 const CACHE_TYPES: u64 = 0x10;
@@ -172,6 +213,7 @@ struct Cache {
     address: u64,
     items: u64,
     owner: u64,
+    #[cfg_attr(windows, allow(dead_code))]
     owner_type: u64,
     notifier: u64,
 }
@@ -200,20 +242,20 @@ impl Inventory {
             Ok((at + 4).wrapping_add_signed((game.u32(at)? as i32).into()))
         };
         // `mov rax, [client]; ret`
-        let getter = relative(game.find_code("libclient.so", GET_CLIENT)? + 7)?;
+        let getter = relative(game.find_code(CLIENT, GET_CLIENT)? + GET_CLIENT_CALL)?;
         ensure!(
             game.u64(getter)? & 0xff00_0000_00ff_ffff == 0xc300_0000_0005_8b48,
             "the item server code changed"
         );
-        let sender = game.find_code("libclient.so", SENDER)?;
+        let sender = game.find_code(CLIENT, SENDER)?;
         ensure!(
             u64::from(game.u32(sender + NAMES_COUNT)?) == COUNT
                 && u64::from(game.u32(sender + NAMES_LIST)?) == LIST,
             "the list of equip changes moved"
         );
         Ok(Self {
-            create: game.find_code("libclient.so", CREATE)?,
-            destroy: game.find_code("libclient.so", DESTROY)?,
+            create: game.find_code(CLIENT, CREATE)?,
+            destroy: game.find_code(CLIENT, DESTROY)?,
             client: relative(getter + 3)?,
             inventory: loadout.manager + INVENTORY,
             sender,
@@ -318,8 +360,13 @@ impl Inventory {
         if real.is_empty() {
             return Ok(false);
         }
-        // Behind the 4 replaced bytes, `push rbp; movzx esi, dl`.
-        thread.call_after_push(self.sender + 4, [self.manager, 0], |at, bytes| {
+        // Behind the 4 replaced bytes: `push rbp; movzx esi, dl` on Linux, `mov rax, rsp;
+        // push rbx` on Windows, where the shuffle flag is the third argument.
+        #[cfg(target_os = "linux")]
+        let arguments = [self.manager, 0];
+        #[cfg(windows)]
+        let arguments = [self.manager, 0, 0];
+        thread.call_after_push(self.sender + 4, arguments, |at, bytes| {
             writer.write(at, bytes)
         })?;
         Ok(true)
@@ -382,11 +429,21 @@ impl Inventory {
             let mut bytes = Vec::new();
             field(&mut bytes, 1, id);
             writer.write(data, &bytes)?;
+            #[cfg(target_os = "linux")]
             let arguments = [
                 cache.items,
                 cache.owner,
                 cache.owner_type,
                 cache.notifier,
+                data,
+                bytes.len() as u64,
+            ];
+            // Windows destroys one level higher, with the same arguments as `create`.
+            #[cfg(windows)]
+            let arguments = [
+                cache.address,
+                cache.notifier,
+                ITEM_TYPE.into(),
                 data,
                 bytes.len() as u64,
             ];

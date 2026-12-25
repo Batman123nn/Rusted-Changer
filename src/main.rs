@@ -1,14 +1,20 @@
-//! The menu. Insert shows and hides it on KDE; elsewhere, bind `skinchanger --toggle` to a key.
+//! The menu. Insert shows and hides it on KDE and Windows; elsewhere, bind `skinchanger --toggle` to a key.
 //! It never touches the game itself: `skinchanger-core` does that.
 mod catalog;
 mod choice;
 mod insert;
 mod menu;
 
+#[cfg(windows)]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
+#[cfg(target_os = "linux")]
 use std::{
-    io::{BufRead, BufReader, ErrorKind},
-    os::unix::net::{UnixListener, UnixStream},
+    io::ErrorKind,
+    os::unix::net::{UnixListener as Listener, UnixStream as Stream},
     path::PathBuf,
+};
+use std::{
+    io::{BufRead, BufReader},
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
 };
@@ -34,20 +40,28 @@ fn quit() -> ! {
 }
 
 fn main() -> Result<()> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    let path = PathBuf::from(dir).join("skinchanger.sock");
-    let running = UnixStream::connect(&path);
+    #[cfg(target_os = "linux")]
+    let path = {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+        PathBuf::from(dir).join("skinchanger.sock")
+    };
+    // shortcut: a fixed local port, so another program on it stops us from starting; pick a
+    // free port at start and save it if that ever happens.
+    #[cfg(windows)]
+    let path = "127.0.0.1:47613";
+    let running = Stream::connect(path);
     if std::env::args().any(|arg| arg == "--toggle") {
         running.map_err(|e| anyhow!("the skin changer is not running: {e}"))?;
         return Ok(());
     }
     ensure!(running.is_err(), "the skin changer is already running");
+    #[cfg(target_os = "linux")]
     if let Err(e) = std::fs::remove_file(&path)
         && e.kind() != ErrorKind::NotFound
     {
         return Err(e.into());
     }
-    let listener = UnixListener::bind(&path)?;
+    let listener = Listener::bind(path)?;
     let settings = Settings::load()?;
 
     let core = std::env::current_exe()?.with_file_name("skinchanger-core");
@@ -55,7 +69,12 @@ fn main() -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .with_context(|| format!("cannot start {}; build with ./build.sh", core.display()))?;
+        .with_context(|| {
+            format!(
+                "cannot start {}; build with the build script",
+                core.display()
+            )
+        })?;
     let core_input = core.stdin.take().context("no pipe to the game part")?;
     let core_output = core.stdout.take().context("no pipe from the game part")?;
 

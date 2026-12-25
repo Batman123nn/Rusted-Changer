@@ -55,10 +55,13 @@ pub struct Kind {
 }
 
 pub fn cache_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))
         .context("HOME is not set")?;
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?);
     Ok(base.join("SkinChanger"))
 }
 
